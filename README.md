@@ -1,5 +1,10 @@
 # Google Search MCP Server
 
+> **Stops working on January 1, 2027.** This server uses Google's Custom Search JSON API, which
+> [Google is shutting down on that date](https://developers.google.com/custom-search/v1/overview)
+> and has closed to new customers. Use [deep-search-mcp](https://github.com/thejusdutt/deep-search-mcp)
+> instead; it gets its results from Serper.
+
 An MCP (Model Context Protocol) server that performs comprehensive web searches using Google Custom Search JSON API with advanced content extraction using Mozilla's Readability algorithm.
 
 **Which one to use:** for plain web search start with [deep-search-mcp](https://github.com/thejusdutt/deep-search-mcp) (one Serper key, Google News results). Use this server if you have Google Custom Search credentials or want a snippets-only tool, [google-research-mcp](https://github.com/thejusdutt/google-research-mcp) for one report from many searches, and [kiro-research-mcp](https://github.com/thejusdutt/kiro-research-mcp) for Tavily search with sessions and citations.
