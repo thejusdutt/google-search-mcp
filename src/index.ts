@@ -2,9 +2,11 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import * as cheerio from "cheerio";
-import { Readability } from "@mozilla/readability";
-import { JSDOM } from "jsdom";
+import { createRequire } from "node:module";
+import { parsePage } from "./parse-page.js";
+import { BlockedUrlError, isBinaryType, safeFetch } from "./safe-fetch.js";
+
+const { version } = createRequire(import.meta.url)("../package.json") as { version: string };
 
 const GOOGLE_API_KEY = process.env.GOOGLE_API_KEY;
 const GOOGLE_CX = process.env.GOOGLE_CX;
@@ -25,6 +27,7 @@ interface GoogleSearchResponse {
     pagemap?: {
       metatags?: Array<{ "article:published_time"?: string }>;
     };
+    image?: { contextLink: string };
   }>;
   searchInformation?: {
     totalResults: string;
@@ -66,16 +69,19 @@ async function googleSearch(
 
   // Add search type specific parameters
   if (searchType === "news") {
-    // For news, we can use tbm=nws or sort by date
+    // The API has no news vertical, so this is a web search sorted by date
     params.append("sort", "date");
   } else if (searchType === "images") {
     params.append("searchType", "image");
   }
 
-  const response = await fetch(`${baseUrl}?${params.toString()}`);
+  const response = await fetch(`${baseUrl}?${params.toString()}`, {
+    signal: AbortSignal.timeout(20000),
+  });
 
   if (!response.ok) {
-    const errorText = await response.text();
+    // The key is in the request URL, so never repeat it from an error body
+    const errorText = (await response.text()).slice(0, 1000).replaceAll(GOOGLE_API_KEY, "[redacted]");
     throw new Error(`Google Custom Search API error: ${response.status} ${response.statusText} - ${errorText}`);
   }
 
@@ -83,6 +89,16 @@ async function googleSearch(
 
   if (!data.items || data.items.length === 0) {
     return [];
+  }
+
+  // For images the item link is the image itself; report its page as the link
+  if (searchType === "images") {
+    return data.items.map((item, idx) => ({
+      title: item.title,
+      link: item.image?.contextLink || item.link,
+      snippet: item.link,
+      position: idx + 1,
+    }));
   }
 
   return data.items.map((item, idx) => ({
@@ -95,103 +111,50 @@ async function googleSearch(
 }
 
 
-// Improved content extraction using Readability
-function extractContentWithReadability(html: string, url: string): string {
-  try {
-    const dom = new JSDOM(html, { url });
-    const reader = new Readability(dom.window.document);
-    const article = reader.parse();
-
-    if (article && article.textContent) {
-      // Clean up the text content
-      return article.textContent
-        .replace(/\s+/g, " ")
-        .replace(/\n\s*\n\s*\n/g, "\n\n")
-        .trim();
-    }
-  } catch {
-    // Fall back to cheerio extraction
-  }
-
-  return extractContentWithCheerio(html);
-}
-
-// Fallback content extraction using Cheerio
-function extractContentWithCheerio(html: string): string {
-  const $ = cheerio.load(html);
-
-  // Remove non-content elements
-  $(
-    "script, style, nav, footer, header, aside, noscript, svg, iframe, form, .ads, .advertisement, .sidebar, .comments, .social-share"
-  ).remove();
-
-  // Try to find main content area
-  let content = "";
-  const contentSelectors = [
-    "article",
-    "main",
-    '[role="main"]',
-    ".post-content",
-    ".article-content",
-    ".entry-content",
-    ".content",
-    "#content",
-    ".post",
-    ".blog-post",
-  ];
-
-  for (const selector of contentSelectors) {
-    const element = $(selector);
-    if (element.length > 0) {
-      content = element.text();
-      break;
-    }
-  }
-
-  // Fallback to body if no content area found
-  if (!content) {
-    content = $("body").text();
-  }
-
-  // Clean up whitespace
-  return content.replace(/\s+/g, " ").replace(/\n\s*\n\s*\n/g, "\n\n").trim();
-}
+class PermanentError extends Error {}
 
 // Retry logic with exponential backoff
 async function fetchWithRetry(
   url: string,
   maxRetries: number = 3,
   baseDelay: number = 1000
-): Promise<Response> {
+): Promise<string> {
   let lastError: Error | null = null;
 
   for (let attempt = 0; attempt < maxRetries; attempt++) {
     try {
-      const response = await fetch(url, {
+      const response = await safeFetch(url, {
         headers: {
           "User-Agent":
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
           Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
           "Accept-Language": "en-US,en;q=0.5",
         },
-        signal: AbortSignal.timeout(15000),
+        timeoutMs: 15000,
       });
 
-      if (response.ok) {
-        return response;
+      if (response.status >= 200 && response.status < 300) {
+        if (isBinaryType(response.contentType)) {
+          throw new PermanentError(`Unsupported content type: ${response.contentType}`);
+        }
+        return response.body;
       }
 
       // Don't retry on client errors (4xx) except 429 (rate limit)
       if (response.status >= 400 && response.status < 500 && response.status !== 429) {
-        throw new Error(`HTTP ${response.status}`);
+        throw new PermanentError(`HTTP ${response.status}`);
       }
 
       lastError = new Error(`HTTP ${response.status}`);
     } catch (error) {
       lastError = error instanceof Error ? error : new Error("Unknown error");
 
-      // Don't retry on timeout
-      if (lastError.message.includes("timeout")) {
+      // Don't retry on timeout, a blocked address, or an error that will not change
+      if (
+        lastError instanceof PermanentError ||
+        lastError instanceof BlockedUrlError ||
+        lastError.message.includes("timeout")
+      ) {
         throw lastError;
       }
     }
@@ -208,19 +171,10 @@ async function fetchWithRetry(
 
 async function fetchUrl(url: string, maxLength: number = 100000): Promise<FetchedContent> {
   try {
-    const response = await fetchWithRetry(url);
-    const html = await response.text();
-
-    // Extract title using cheerio
-    const $ = cheerio.load(html);
-    const title =
-      $("title").text().trim() ||
-      $('meta[property="og:title"]').attr("content") ||
-      $('meta[name="title"]').attr("content") ||
-      "";
-
-    // Use Readability for better content extraction
-    let text = extractContentWithReadability(html, url);
+    const html = await fetchWithRetry(url);
+    const page = await parsePage(html, url);
+    const title = page.title;
+    let text = page.text;
 
     // Calculate word count before truncation
     const wordCount = text.split(/\s+/).length;
@@ -280,8 +234,12 @@ function formatResponse(
 
   let response = `# Deep Search Results for: "${query}"\n\n`;
   response += `**Search Type:** ${searchType}\n`;
-  response += `**Results:** ${searchResults.length} found, ${successCount} pages fetched successfully\n`;
-  response += `**Total Content:** ~${totalWords.toLocaleString()} words\n\n`;
+  if (searchType === "images") {
+    response += `**Results:** ${searchResults.length} found\n\n`;
+  } else {
+    response += `**Results:** ${searchResults.length} found, ${successCount} pages fetched successfully\n`;
+    response += `**Total Content:** ~${totalWords.toLocaleString()} words\n\n`;
+  }
   response += "---\n\n";
 
   for (let i = 0; i < searchResults.length; i++) {
@@ -295,7 +253,9 @@ function formatResponse(
     }
     response += "\n";
 
-    if (fetched?.success && fetched.content) {
+    if (searchType === "images") {
+      response += `**Image URL:** ${search.snippet}\n\n`;
+    } else if (fetched?.success && fetched.content) {
       const content =
         fetched.content.length > maxContentPerPage
           ? fetched.content.substring(0, maxContentPerPage) + "\n\n[Content truncated...]"
@@ -315,7 +275,7 @@ function formatResponse(
 // Create MCP Server
 const server = new McpServer({
   name: "google-search-mcp",
-  version: "2.1.0",
+  version,
 });
 
 // Register the google_search tool (simple search with snippets only)
@@ -439,7 +399,8 @@ server.tool(
       }
 
       // Step 2: Fetch all URLs with controlled concurrency
-      const urls = searchResults.map((r) => r.link);
+      // Image search returns URLs only, no page is fetched
+      const urls = search_type === "images" ? [] : searchResults.map((r) => r.link);
       const fetchedContents = await fetchAllUrls(urls, 5);
 
       // Step 3: Format and return response
@@ -533,9 +494,8 @@ async function main() {
     const transport = new StdioServerTransport();
     await server.connect(transport);
   } catch (error) {
-    // Write error to a file for debugging since we can't use stderr
-    const fs = await import("fs");
-    fs.writeFileSync("/tmp/deep-search-mcp-error.log", String(error));
+    // stdout carries the MCP protocol, so errors go to stderr
+    console.error("Failed to start:", error);
     process.exit(1);
   }
 }
