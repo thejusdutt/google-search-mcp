@@ -2,18 +2,21 @@
 
 An MCP (Model Context Protocol) server that performs comprehensive web searches using Google Custom Search JSON API with advanced content extraction using Mozilla's Readability algorithm.
 
+**Which one to use:** for plain web search start with [deep-search-mcp](https://github.com/thejusdutt/deep-search-mcp) (one Serper key, Google News results). Use this server if you have Google Custom Search credentials or want a snippets-only tool, [google-research-mcp](https://github.com/thejusdutt/google-research-mcp) for one report from many searches, and [kiro-research-mcp](https://github.com/thejusdutt/kiro-research-mcp) for Tavily search with sessions and citations.
+
 ## Features
 
 - **Three Search Modes**:
   - `google_search` - Fast snippet-only search for quick lookups
   - `deep_search` - Full content extraction with Readability algorithm
-  - `deep_search_news` - News-optimized deep search
+  - `deep_search_news` - Deep search with the newest results first
 - **Google Custom Search API** - Uses official Google Custom Search JSON API
 - **Advanced Content Extraction** - Uses Mozilla's Readability algorithm (same as Firefox Reader View) for clean article extraction
-- **Multiple Search Types** - Web search, news search, and image search
+- **Multiple Search Types** - Web search, news search (web results sorted by date), and image search (URLs only)
 - **Domain Filtering** - Include or exclude specific domains from results
 - **Retry Logic** - Automatic retries with exponential backoff for reliability
 - **Controlled Concurrency** - Fetches pages in batches to avoid overwhelming servers
+- **Safe Fetching** - Only public http(s) addresses, checked on every redirect; 15 s and 5 MB per page; PDFs and other binary files are skipped
 
 ## Prerequisites
 
@@ -185,13 +188,13 @@ Add to `claude_desktop_config.json`:
 ## How It Works
 
 1. **Search** - Queries Google Custom Search API to get top results
-2. **Fetch** - Downloads each result page with retry logic
+2. **Fetch** - Downloads each result page with retry logic (web/news only)
 3. **Extract** - Uses Mozilla Readability to extract clean article content
 4. **Format** - Returns consolidated markdown with full content from each page
 
 ## Requirements
 
-- Node.js 18+
+- Node.js 20.19+, 22.12+ or 24+
 - Google Cloud API key with Custom Search API enabled
 - Programmable Search Engine ID (CX)
 
